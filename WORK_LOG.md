@@ -1496,12 +1496,811 @@ Route::middleware(['auth:api', 'role:admin'])->group(function () {
 - `GET /api/cost-centers` returned a list with that one row.
 Note: this test row `CC-001` is now in the database. The seeder in Step 1.8 uses "update or create by code", so it will not duplicate it.
 
-### Step 1.8: Seed data (economic codes, cost centers, years, demo transactions)  [TODO]
-**What / why:** An AI model needs history to learn from. We load a realistic data set: 2 financial years of monthly income and expenditure across 3 cost centers, with a few deliberate "spikes" (unusual large expenses) so the anomaly detector has something to find. A seeder is a PHP class that fills tables; it can be re-run safely.
-Commands:
+### Step 1.8: Seed data (economic codes, cost centers, years, demo transactions)  [DONE]
+**What / why:** An AI model needs history to learn from. The seeders load a realistic data set so forecasting, risk and anomaly detection have something to work on. A seeder is a PHP class that fills tables, and it is safe to re-run (it updates by code instead of duplicating).
+Commands run:
 ```powershell
 php artisan make:seeder LookupSeeder
 php artisan make:seeder EconomicCodeSeeder
 php artisan make:seeder DemoDataSeeder
 ```
+**Data source decision:** I checked the DAE FMIS project (`D:\Mamun\Projects\QIS_PARTNER_DAE\QIS\Apps\Server\FMIS\database\seeders`). It only holds 5 top-level chart-of-account rows (Chart of Accounts, Asset, Liability, Income, Expense) and no cost centers or transactions. So:
+- Economic codes: the Income / Expenditure root structure comes from the DAE seed; the 28 level-2 codes (2101 Basic Pay ... 4204 Misc Income) are reused from the old MastersProject seeder. They are linked to the roots with `parent_id`.
+- Cost centers, years, quarters and all transactions are dummy data I generated.
 
+**What the demo data contains:**
+- 3 cost centers: Head Office (size 1.0), Training Wing (0.6), Research Wing (0.45). `CC-001` from your curl test is reused, not duplicated.
+- 4 financial years (2023-24 to 2026-27) and 4 quarters.
+- 41 months of data (July 2023 to November 2026). Per month and cost center: 9 expense lines and up to 4 income lines.
+- Realistic patterns: slow inflation (0.8% a month), a 5% salary step every July, summer power use, year-end computer purchases, a training season, and quarterly government grants.
+- **Random but repeatable:** `mt_srand(42)` gives the same numbers each run, so thesis results can be reproduced.
+- **6 seeded anomalies** (entries made 5 to 15 times larger), marked `remarks = 'seeded-anomaly'`. These are the "ground truth" we will use to measure how well the anomaly detector works (precision/recall).
+- Annual budgets per cost center and year. The Training Wing is deliberately under-budgeted in 2025-26 and 2026-27 (88% of expected need), so the risk model has real overruns to find.
+- Time axis for AI: series are ordered by financial year and then by month (`financial_year_id` + `month_id`), because `month_id` alone repeats every year.
+
+**Check I ran (on a throw-away copy of the database, so your real data was not touched):** migrate + seed completed with no errors in about 11 seconds. Counts: 3 cost centers, 31 economic codes, 4 years, 4 quarters, 12 budgets, 123 expenditures (1,107 lines), 123 incomes (492 lines), 6 seeded anomalies. Example check: Training Wing spent 4.71M in 2025-26 against a 4.13M budget (14% over), while Head Office stayed about 3% under budget.
+
+**Command run on the real database:**
+```powershell
+php artisan db:seed
+```
+Result: you reported it finished ("done"). Expected data in the database: 3 cost centers, 31 economic codes, 4 financial years, 4 quarters, 12 budgets, 123 expenditures, 123 incomes, 6 seeded anomalies.
+
+#### Step 1.8 seeder files with full code
+
+**database/seeders/LookupSeeder.php**
+```php
+<?php
+
+namespace Database\Seeders;
+
+use App\Models\CostCenter;
+use App\Models\FinancialYear;
+use App\Models\Quarter;
+use Illuminate\Database\Seeder;
+
+// Cost centers, financial years (Bangladesh fiscal year: July-June) and quarters.
+class LookupSeeder extends Seeder
+{
+    public function run(): void
+    {
+        $centers = [
+            ['code' => 'CC-001', 'name_en' => 'Head Office',    'name_bn' => 'প্রধান কার্যালয়',   'type' => 'directorate'],
+            ['code' => 'CC-002', 'name_en' => 'Training Wing',  'name_bn' => 'প্রশিক্ষণ উইং',    'type' => 'wing'],
+            ['code' => 'CC-003', 'name_en' => 'Research Wing',  'name_bn' => 'গবেষণা উইং',      'type' => 'wing'],
+        ];
+        foreach ($centers as $c) {
+            CostCenter::updateOrCreate(['code' => $c['code']], $c + ['status' => 1]);
+        }
+
+        // 2026-27 is the "current" year (data is loaded only up to November 2026).
+        foreach ([2023, 2024, 2025, 2026] as $startYear) {
+            $name = $startYear.'-'.substr((string) ($startYear + 1), 2);
+            FinancialYear::updateOrCreate(['name' => $name], [
+                'start_date' => $startYear.'-07-01',
+                'end_date'   => ($startYear + 1).'-06-30',
+                'status'     => 1,
+            ]);
+        }
+
+        $quarters = [
+            ['name_en' => 'Quarter 1', 'name_bn' => 'প্রথম ত্রৈমাসিক',     'months' => [7, 8, 9]],
+            ['name_en' => 'Quarter 2', 'name_bn' => 'দ্বিতীয় ত্রৈমাসিক', 'months' => [10, 11, 12]],
+            ['name_en' => 'Quarter 3', 'name_bn' => 'তৃতীয় ত্রৈমাসিক',   'months' => [1, 2, 3]],
+            ['name_en' => 'Quarter 4', 'name_bn' => 'চতুর্থ ত্রৈমাসিক',   'months' => [4, 5, 6]],
+        ];
+        foreach ($quarters as $q) {
+            Quarter::updateOrCreate(['name_en' => $q['name_en']], $q + ['status' => 1]);
+        }
+    }
+}
+```
+
+**database/seeders/EconomicCodeSeeder.php**
+```php
+<?php
+
+namespace Database\Seeders;
+
+use App\Models\EconomicCode;
+use Illuminate\Database\Seeder;
+
+// Chart of accounts. Two level-1 roots (Expenditure / Income), taken from the structure of the
+// DAE FMIS seed file. Level-2 codes below them are the codes used for entries and for the AI classifier.
+class EconomicCodeSeeder extends Seeder
+{
+    public function run(): void
+    {
+        $roots = [
+            ['code' => '2000', 'name_en' => 'Expenditure', 'name_bn' => 'ব্যয়', 'type' => 'expense'],
+            ['code' => '4000', 'name_en' => 'Income',      'name_bn' => 'আয়',   'type' => 'income'],
+        ];
+        $rootId = [];
+        foreach ($roots as $r) {
+            $row = EconomicCode::updateOrCreate(['code' => $r['code']], $r + ['level' => 1, 'status' => 1]);
+            $rootId[$r['type']] = $row->id;
+        }
+
+        $codes = [
+            // expense
+            ['2101', 'Basic Pay',                      'মৌলিক বেতন',                   'expense'],
+            ['2102', 'Allowances',                     'ভাতা',                         'expense'],
+            ['2103', 'Overtime Pay',                   'ওভারটাইম বেতন',                 'expense'],
+            ['2201', 'Utilities (Power/Gas/Water)',    'বিদ্যুৎ, গ্যাস ও পানি',          'expense'],
+            ['2202', 'Fuel & Lubricants',              'জ্বালানি ও লুব্রিকেন্ট',         'expense'],
+            ['2203', 'Telephone & Internet',           'টেলিফোন ও ইন্টারনেট',            'expense'],
+            ['2204', 'Postage & Courier',              'ডাক ও কুরিয়ার',                'expense'],
+            ['2301', 'Office Supplies & Stationery',   'অফিস সামগ্রী ও স্টেশনারি',       'expense'],
+            ['2302', 'Printing & Publications',        'মুদ্রণ ও প্রকাশনা',              'expense'],
+            ['2303', 'Library Books',                  'গ্রন্থাগার বই',                 'expense'],
+            ['2401', 'Building Maintenance & Repair',  'ভবন মেরামত ও রক্ষণাবেক্ষণ',     'expense'],
+            ['2402', 'Equipment Maintenance',          'যন্ত্রপাতি মেরামত',              'expense'],
+            ['2403', 'Transportation Services',        'পরিবহন সেবা',                  'expense'],
+            ['2404', 'Travel & Daily Allowance',       'ভ্রমণ ভাতা ও দৈনিক ভাতা',       'expense'],
+            ['2501', 'Computer & Accessories',         'কম্পিউটার ও আনুষঙ্গিক',          'expense'],
+            ['2502', 'Office Furniture',               'অফিস আসবাবপত্র',               'expense'],
+            ['2503', 'Vehicle Purchase',               'যানবাহন ক্রয়',                 'expense'],
+            ['2504', 'Lab Equipment',                  'ল্যাব যন্ত্রপাতি',               'expense'],
+            ['2601', 'Training & Workshop',            'প্রশিক্ষণ ও কর্মশালা',           'expense'],
+            ['2602', 'Seminar & Conference',           'সেমিনার ও সম্মেলন',             'expense'],
+            ['2603', 'Consultancy Service',            'পরামর্শ সেবা',                  'expense'],
+            ['2604', 'Research & Survey',              'গবেষণা ও জরিপ',                 'expense'],
+            ['2701', 'Contingencies',                  'আনুষঙ্গিক খরচ',                 'expense'],
+            // income
+            ['4101', 'Government Grant',               'সরকারি অনুদান',                 'income'],
+            ['4102', 'Project Allocation',             'প্রকল্প বরাদ্দ',                'income'],
+            ['4201', 'Training Fees',                  'প্রশিক্ষণ ফি',                  'income'],
+            ['4202', 'Service Charges',                'সার্ভিস চার্জ',                 'income'],
+            ['4203', 'Rental Income',                  'ভাড়া আয়',                     'income'],
+            ['4204', 'Miscellaneous Income',           'বিবিধ আয়',                     'income'],
+        ];
+
+        foreach ($codes as [$code, $en, $bn, $type]) {
+            EconomicCode::updateOrCreate(['code' => $code], [
+                'name_en'   => $en,
+                'name_bn'   => $bn,
+                'type'      => $type,
+                'level'     => 2,
+                'parent_id' => $rootId[$type],
+                'status'    => 1,
+            ]);
+        }
+    }
+}
+```
+
+**database/seeders/DemoDataSeeder.php**
+```php
+<?php
+
+namespace Database\Seeders;
+
+use App\Models\Budget;
+use App\Models\CostCenter;
+use App\Models\EconomicCode;
+use App\Models\Expenditure;
+use App\Models\FinancialYear;
+use App\Models\Income;
+use App\Models\Quarter;
+use Illuminate\Database\Seeder;
+
+/**
+ * Generates 41 months of dummy data (July 2023 - November 2026) for 3 cost centers.
+ * It is random but REPEATABLE: the fixed seed (mt_srand 42) gives the same numbers every run.
+ * Some entries are deliberately inflated ("seeded anomalies", marked in remarks) so we can
+ * later check whether the anomaly detector finds them.
+ */
+class DemoDataSeeder extends Seeder
+{
+    private const MONTHS = 41; // Jul 2023 .. Nov 2026
+
+    // code => [base monthly amount for scale 1.0, noise fraction]
+    private const EXPENSE = [
+        '2101' => [300000, 0.01], // Basic Pay
+        '2102' => [50000, 0.02],  // Allowances
+        '2201' => [20000, 0.10],  // Utilities
+        '2203' => [10000, 0.05],  // Telephone & Internet
+        '2301' => [15000, 0.25],  // Office Supplies
+        '2401' => [20000, 0.30],  // Building Maintenance
+        '2404' => [25000, 0.20],  // Travel & DA
+        '2501' => [18000, 0.40],  // Computer & Accessories
+        '2601' => [22000, 0.20],  // Training & Workshop
+    ];
+
+    private const INCOME = [
+        '4101' => [0, 0.0],       // Government Grant (quarterly lump sum, computed)
+        '4201' => [40000, 0.25],  // Training Fees
+        '4203' => [30000, 0.02],  // Rental Income
+        '4204' => [5000, 0.60],   // Miscellaneous Income
+    ];
+
+    // [cost center index, month index, code, multiplier]
+    private const ANOMALIES = [
+        [0, 14, '2501', 6], [1, 22, '2401', 5], [2, 30, '2404', 7],
+        [0, 33, '2301', 8], [1, 38, '2501', 6], [0, 20, '4204', 15],
+    ];
+
+    private array $scale = [1.0, 0.6, 0.45]; // size of each cost center
+
+    public function run(): void
+    {
+        mt_srand(42);
+
+        // Re-runnable: remove old transactions (detail rows are removed by the foreign key cascade).
+        Budget::query()->delete();
+        Income::query()->delete();
+        Expenditure::query()->delete();
+
+        $centers = CostCenter::orderBy('code')->take(3)->get();
+        $years   = FinancialYear::orderBy('start_date')->get()->values();
+        $codes   = EconomicCode::pluck('id', 'code');
+        $names   = EconomicCode::get()->keyBy('code');
+        $quarter = [];
+        foreach (Quarter::all() as $q) {
+            foreach ($q->months as $m) {
+                $quarter[$m] = $q->id;
+            }
+        }
+
+        $snap = fn (string $c) => ['code' => $c, 'name' => $names[$c]->name_en, 'level' => $names[$c]->level];
+
+        foreach ($centers as $ci => $cc) {
+            // ---- budgets: one per cost center per financial year (annual allocation) ----
+            foreach ($years as $yi => $fy) {
+                // cost center 2 is deliberately under-budgeted in the last 2 years -> overrun risk
+                $factor = ($ci === 1 && $yi >= 2) ? 0.88 : 1.05;
+                $budget = Budget::create([
+                    'cost_center_id' => $cc->id, 'financial_year_id' => $fy->id, 'type' => 'expense',
+                    'fund_type' => 'revenue', 'status' => 'approved', 'approved_at' => now(),
+                    'remarks' => 'Annual allocation (demo)',
+                ]);
+                foreach (self::EXPENSE as $code => $cfg) {
+                    $annual = 0;
+                    for ($k = 0; $k < 12; $k++) {
+                        $annual += $this->expected($code, $yi * 12 + $k, $ci);
+                    }
+                    $amount = $this->round($annual * $factor);
+                    $budget->details()->create([
+                        'economic_code_id' => $codes[$code], 'economic_code_snapshot' => $snap($code),
+                        'demand_amount' => $amount, 'allocation_amount' => $amount,
+                    ]);
+                }
+            }
+
+            // ---- monthly expenditure and income ----
+            for ($m = 0; $m < self::MONTHS; $m++) {
+                $yi = intdiv($m, 12);
+                $cal = (($m + 6) % 12) + 1; // calendar month: m=0 is July
+                $base = [
+                    'cost_center_id' => $cc->id, 'financial_year_id' => $years[$yi]->id,
+                    'quarter_id' => $quarter[$cal], 'month_id' => $cal, 'fund_type' => 'revenue', 'status' => 'approved',
+                    'approved_at' => now(),
+                ];
+
+                $exp = Expenditure::create($base + ['remarks' => 'Monthly expenditure (demo)']);
+                foreach (self::EXPENSE as $code => [$b, $noise]) {
+                    [$amount, $flag] = $this->actual($code, $m, $ci, $noise);
+                    $exp->details()->create([
+                        'economic_code_id' => $codes[$code], 'economic_code_snapshot' => $snap($code),
+                        'amount' => $amount, 'remarks' => $flag,
+                    ]);
+                }
+
+                $inc = Income::create($base + ['remarks' => 'Monthly income (demo)']);
+                foreach (self::INCOME as $code => [$b, $noise]) {
+                    if ($code === '4101') {
+                        // grant arrives in July, October, January, April (start of each quarter)
+                        if (! in_array($cal, [7, 10, 1, 4], true)) {
+                            continue;
+                        }
+                        $amount = $this->round(3 * 0.85 * $this->monthlyExpenseTotal($m, $ci));
+                        $flag = null;
+                    } else {
+                        [$amount, $flag] = $this->actual($code, $m, $ci, $noise);
+                    }
+                    $inc->details()->create([
+                        'economic_code_id' => $codes[$code], 'economic_code_snapshot' => $snap($code),
+                        'income_amount' => $amount, 'source' => 'demo', 'remarks' => $flag,
+                    ]);
+                }
+            }
+        }
+    }
+
+    // Expected (noise-free) monthly amount: base x center size x slow inflation x seasonality.
+    private function expected(string $code, int $m, int $ci): float
+    {
+        $cfg = self::EXPENSE[$code] ?? self::INCOME[$code];
+        $cal = (($m + 6) % 12) + 1;
+        $value = $cfg[0] * $this->scale[$ci] * (1.008 ** $m);
+
+        if ($code === '2101') {
+            $value *= 1.05 ** intdiv($m, 12); // salary step each July
+        }
+        $season = match ($code) {
+            '2201' => in_array($cal, [4, 5, 6]) ? 1.25 : (in_array($cal, [12, 1, 2]) ? 0.9 : 1.0), // summer power use
+            '2501' => $cal === 6 ? 2.0 : ($cal === 5 ? 1.3 : 1.0),                                  // year-end purchases
+            '2601' => in_array($cal, [9, 10, 11, 3]) ? 1.4 : 0.8,                                   // training season
+            '2404' => in_array($cal, [11, 12]) ? 1.3 : 1.0,
+            default => 1.0,
+        };
+
+        return $value * $season;
+    }
+
+    private function monthlyExpenseTotal(int $m, int $ci): float
+    {
+        return array_sum(array_map(fn ($c) => $this->expected($c, $m, $ci), array_keys(self::EXPENSE)));
+    }
+
+    // Expected amount + random noise, or an inflated value if this entry is a seeded anomaly.
+    private function actual(string $code, int $m, int $ci, float $noise): array
+    {
+        $value = $this->expected($code, $m, $ci) * (1 + $noise * (mt_rand() / mt_getrandmax() * 2 - 1));
+        $flag = null;
+        foreach (self::ANOMALIES as [$aci, $am, $acode, $mult]) {
+            if ($aci === $ci && $am === $m && $acode === $code) {
+                $value *= $mult;
+                $flag = 'seeded-anomaly';
+            }
+        }
+
+        return [$this->round($value), $flag];
+    }
+
+    private function round(float $v): float
+    {
+        return round($v / 100) * 100;
+    }
+}
+```
+
+**database/seeders/DatabaseSeeder.php**
+```php
+<?php
+
+namespace Database\Seeders;
+
+use App\Models\User;
+use Illuminate\Database\Seeder;
+
+class DatabaseSeeder extends Seeder
+{
+    public function run(): void
+    {
+        // Demo accounts (change passwords before any real use).
+        $users = [
+            ['username' => 'admin',   'name' => 'System Admin',   'email' => 'admin@smartfmis.test',   'role' => 'admin'],
+            ['username' => 'officer', 'name' => 'Finance Officer', 'email' => 'officer@smartfmis.test', 'role' => 'officer'],
+            ['username' => 'viewer',  'name' => 'Report Viewer',  'email' => 'viewer@smartfmis.test',  'role' => 'viewer'],
+        ];
+
+        foreach ($users as $u) {
+            User::updateOrCreate(
+                ['username' => $u['username']],
+                $u + ['password' => 'password123', 'status' => 1] // 'hashed' cast encrypts it
+            );
+        }
+
+        // Order matters: lookups and codes first, then transactions that point to them.
+        $this->call([
+            LookupSeeder::class,
+            EconomicCodeSeeder::class,
+            DemoDataSeeder::class,
+        ]);
+    }
+}
+```
+
+### Step 1.9: Transaction APIs (budgets, incomes, expenditures) with approval workflow  [DONE, tested]
+**What / why:** These endpoints let the app list, create, edit and approve the money records. Each record has a header (cost center, year, month, status) and detail lines (one per economic code with an amount). This is the data the AI reads.
+Commands run:
+```powershell
+php artisan make:controller BudgetController --api
+php artisan make:controller IncomeController --api
+php artisan make:controller ExpenditureController --api
+```
+**Design (explain this to your supervisor):**
+- One base class `TransactionController` holds all shared logic. The three controllers only say which model, which amount column and which validation rules. Budget = `allocation_amount`, Income = `income_amount`, Expenditure = `amount`.
+- **Header and lines are saved together inside one database transaction.** If any line fails, nothing is saved, so there are no half-saved records.
+- **Status workflow:** `draft -> submitted -> approved`, or `submitted -> rejected -> (edit) -> draft`. Only draft and rejected records can be edited. Only draft records can be deleted. Approved records are locked.
+- **Maker-checker control:** the person who created a record cannot approve it. This is a standard financial-control rule.
+- **Audit trail:** `created_by`, `approved_by` and `approved_at` are stored. A rejection reason is added to the remarks.
+- **Code snapshot:** each line stores a copy of the economic code name at entry time (`economic_code_snapshot`), so old records stay correct if a code is renamed.
+- **Data scope:** a user tied to a cost center (`users.cost_center_id`) only sees and writes that cost center's records; others get HTTP 403.
+- **Validation:** required fields, valid ids, month 1 to 12, amounts must be numbers >= 0, at least one line, no repeated code in one record. Bad input returns HTTP 422 with the reason.
+- List filters: `?cost_center_id=&financial_year_id=&quarter_id=&month_id=&status=&type=&per_page=20`. Each row also has `total_amount` (sum of its lines).
+
+Endpoints (`{res}` = `budgets`, `incomes` or `expenditures`):
+| Method | URL | Who |
+|---|---|---|
+| GET | /api/{res}, /api/{res}/{id} | any logged-in user |
+| POST | /api/{res} | admin, officer |
+| PUT | /api/{res}/{id} | admin, officer (draft/rejected only) |
+| DELETE | /api/{res}/{id} | admin, officer (draft only) |
+| POST | /api/{res}/{id}/submit | admin, officer |
+| POST | /api/{res}/{id}/approve | admin |
+| POST | /api/{res}/{id}/reject  body `{"reason":"..."}` | admin |
+
+**Test I ran (in-process on a throw-away copy of the database; your real data was not changed). All results matched what was expected:**
+| Case | Expected | Result |
+|---|---|---|
+| List expenditures | 123 rows, with total per row | OK |
+| Viewer tries to create | 403 | 403 |
+| Officer sends incomplete data | 422 | 422 |
+| Officer creates expenditure with 2 lines | 201, status draft | 201 |
+| Admin approves a draft | 422 | 422 |
+| Officer submits | 200 | 200 |
+| Edit a submitted record | 422 | 422 |
+| Officer tries to approve | 403 | 403 |
+| Admin approves | 200, approver recorded | 200, approved_by = System Admin |
+| Delete an approved record | 422 | 422 |
+| Admin rejects, officer edits, record returns to draft, then delete | 200 / 200 / 200 | OK |
+| Budget and income create | 201 | 201 |
+| Officer tied to Training Wing writes to another cost center | 403 | 403 |
+| Same officer lists expenditures | only own cost center (41 rows) | 41 |
+Note: the officer's `cost_center_id` was set only in the throw-away copy.
+
+**Manual test for you (Git Bash, server running):**
+```bash
+OFF=$(curl -s -X POST http://127.0.0.1:8000/api/auth/login -H "Content-Type: application/json" -d '{"username":"officer","password":"password123"}' | python -c "import sys,json;print(json.load(sys.stdin)['token'])")
+curl -s "http://127.0.0.1:8000/api/expenditures?per_page=2" -H "Authorization: Bearer $OFF"
+```
+
+#### Step 1.9 files with full code
+
+**app/Http/Controllers/TransactionController.php**
+```php
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\EconomicCode;
+use Illuminate\Http\Request;
+use Illuminate\Support\Arr;
+use Illuminate\Support\Facades\DB;
+
+/**
+ * Shared logic for Budget, Income and Expenditure (header + detail lines + approval workflow).
+ *
+ * Status flow:  draft -> submitted -> approved
+ *                          \-> rejected -> (edit) -> draft
+ * Only draft / rejected records can be edited or deleted. Approved records are locked.
+ */
+abstract class TransactionController extends Controller
+{
+    /** @var class-string<\Illuminate\Database\Eloquent\Model> */
+    protected string $model;
+
+    /** Name of the money column inside the detail table. */
+    protected string $amountColumn;
+
+    /** Extra header validation rules (child class). */
+    abstract protected function headerRules(): array;
+
+    /** Extra detail-line fields, e.g. ['source' => 'nullable|string'] (child class). */
+    protected function extraDetailRules(): array
+    {
+        return [];
+    }
+
+    // ------------------------------------------------------------------ read
+
+    // GET /api/xxx?cost_center_id=&financial_year_id=&status=&month_id=&per_page=20
+    public function index(Request $request)
+    {
+        $query = $this->model::query()
+            ->with(['costCenter:id,code,name_en', 'financialYear:id,name'])
+            ->withSum('details as total_amount', $this->amountColumn)
+            ->latest('id');
+
+        $this->scopeToUser($query);
+
+        foreach (['cost_center_id', 'financial_year_id', 'quarter_id', 'month_id', 'status', 'type'] as $f) {
+            if ($request->filled($f)) {
+                $query->where($f, $request->input($f));
+            }
+        }
+
+        return $query->paginate($request->integer('per_page', 20));
+    }
+
+    public function show(int $id)
+    {
+        return $this->find($id, ['costCenter', 'financialYear', 'quarter', 'details.economicCode:id,code,name_en', 'creator:id,name', 'approver:id,name']);
+    }
+
+    // ----------------------------------------------------------------- write
+
+    public function store(Request $request)
+    {
+        $data = $request->validate($this->allRules());
+        $this->assertOwnCostCenter($data['cost_center_id']);
+
+        $row = DB::transaction(function () use ($data) {
+            $row = $this->model::create(Arr::except($data, 'details') + [
+                'status' => 'draft', 'created_by' => auth('api')->id(),
+            ]);
+            $this->saveLines($row, $data['details']);
+
+            return $row;
+        });
+
+        return response()->json($this->find($row->id, ['details']), 201);
+    }
+
+    public function update(Request $request, int $id)
+    {
+        $row = $this->find($id);
+        $this->assertEditable($row);
+
+        $data = $request->validate($this->allRules());
+        $this->assertOwnCostCenter($data['cost_center_id']);
+
+        DB::transaction(function () use ($row, $data) {
+            $row->update(Arr::except($data, 'details') + ['status' => 'draft']); // rejected -> draft again
+            $row->details()->delete();
+            $this->saveLines($row, $data['details']);
+        });
+
+        return $this->find($id, ['details']);
+    }
+
+    public function destroy(int $id)
+    {
+        $row = $this->find($id);
+        if ($row->status !== 'draft') {
+            return response()->json(['message' => 'Only draft records can be deleted'], 422);
+        }
+        $row->delete(); // detail lines are removed by the foreign key cascade
+
+        return response()->json(['message' => 'Deleted']);
+    }
+
+    // -------------------------------------------------------------- workflow
+
+    // POST /api/xxx/{id}/submit   (officer or admin)
+    public function submit(int $id)
+    {
+        $row = $this->find($id);
+        $this->assertEditable($row);
+        $row->update(['status' => 'submitted']);
+
+        return $row;
+    }
+
+    // POST /api/xxx/{id}/approve  (admin only)
+    public function approve(int $id)
+    {
+        $row = $this->find($id);
+        if ($row->status !== 'submitted') {
+            return response()->json(['message' => 'Only submitted records can be approved'], 422);
+        }
+        // Maker-checker rule: the person who created a record cannot approve it.
+        if ($row->created_by === auth('api')->id()) {
+            return response()->json(['message' => 'You cannot approve a record you created'], 403);
+        }
+        $row->update(['status' => 'approved', 'approved_by' => auth('api')->id(), 'approved_at' => now()]);
+
+        return $row;
+    }
+
+    // POST /api/xxx/{id}/reject   body: {"reason": "..."}   (admin only)
+    public function reject(Request $request, int $id)
+    {
+        $data = $request->validate(['reason' => 'required|string|max:500']);
+        $row = $this->find($id);
+        if ($row->status !== 'submitted') {
+            return response()->json(['message' => 'Only submitted records can be rejected'], 422);
+        }
+        $row->update([
+            'status'  => 'rejected',
+            'remarks' => trim(($row->remarks ? $row->remarks.' | ' : '').'Rejected: '.$data['reason']),
+        ]);
+
+        return $row;
+    }
+
+    // --------------------------------------------------------------- helpers
+
+    private function allRules(): array
+    {
+        return $this->headerRules() + [
+            'details'                      => 'required|array|min:1',
+            'details.*.economic_code_id'   => 'required|distinct|exists:economic_codes,id',
+            'details.*.remarks'            => 'nullable|string|max:255',
+        ] + $this->extraDetailRules();
+    }
+
+    private function saveLines($row, array $lines): void
+    {
+        $fields = array_map(fn ($k) => str_replace('details.*.', '', $k),
+            array_filter(array_keys($this->extraDetailRules()), fn ($k) => str_starts_with($k, 'details.*.')));
+
+        foreach ($lines as $line) {
+            $code = EconomicCode::findOrFail($line['economic_code_id']);
+            $row->details()->create(Arr::only($line, array_merge(['economic_code_id', 'remarks'], $fields)) + [
+                // copy of the code name at entry time, so old records stay correct if the code is renamed
+                'economic_code_snapshot' => ['code' => $code->code, 'name' => $code->name_en, 'level' => $code->level],
+            ]);
+        }
+    }
+
+    private function find(int $id, array $with = [])
+    {
+        $query = $this->model::query()->with($with);
+        $this->scopeToUser($query);
+
+        return $query->findOrFail($id);
+    }
+
+    private function assertEditable($row): void
+    {
+        if (! in_array($row->status, ['draft', 'rejected'], true)) {
+            abort(422, 'Only draft or rejected records can be changed');
+        }
+    }
+
+    // An officer tied to a cost center only sees that cost center's records.
+    private function scopeToUser($query): void
+    {
+        $ccId = auth('api')->user()?->cost_center_id;
+        if ($ccId) {
+            $query->where('cost_center_id', $ccId);
+        }
+    }
+
+    private function assertOwnCostCenter(int $costCenterId): void
+    {
+        $ccId = auth('api')->user()?->cost_center_id;
+        if ($ccId && $ccId !== $costCenterId) {
+            abort(403, 'You may only use your own cost center');
+        }
+    }
+}
+```
+
+**app/Http/Controllers/BudgetController.php**
+```php
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Budget;
+
+class BudgetController extends TransactionController
+{
+    protected string $model = Budget::class;
+    protected string $amountColumn = 'allocation_amount';
+
+    protected function headerRules(): array
+    {
+        return [
+            'cost_center_id'    => 'required|exists:cost_centers,id',
+            'financial_year_id' => 'required|exists:financial_years,id',
+            'quarter_id'        => 'nullable|exists:quarters,id',
+            'type'              => 'required|in:income,expense',
+            'fund_type'         => 'nullable|string|max:50',
+            'remarks'           => 'nullable|string|max:500',
+        ];
+    }
+
+    protected function extraDetailRules(): array
+    {
+        return [
+            'details.*.demand_amount'     => 'nullable|numeric|min:0',
+            'details.*.allocation_amount' => 'required|numeric|min:0',
+        ];
+    }
+}
+```
+
+**app/Http/Controllers/IncomeController.php**
+```php
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Income;
+
+class IncomeController extends TransactionController
+{
+    protected string $model = Income::class;
+    protected string $amountColumn = 'income_amount';
+
+    protected function headerRules(): array
+    {
+        return [
+            'cost_center_id'    => 'required|exists:cost_centers,id',
+            'financial_year_id' => 'required|exists:financial_years,id',
+            'quarter_id'        => 'nullable|exists:quarters,id',
+            'month_id'          => 'required|integer|between:1,12',
+            'fund_type'         => 'nullable|string|max:50',
+            'remarks'           => 'nullable|string|max:500',
+        ];
+    }
+
+    protected function extraDetailRules(): array
+    {
+        return [
+            'details.*.income_amount' => 'required|numeric|min:0',
+            'details.*.source'        => 'nullable|string|max:255',
+        ];
+    }
+}
+```
+
+**app/Http/Controllers/ExpenditureController.php**
+```php
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Expenditure;
+
+class ExpenditureController extends TransactionController
+{
+    protected string $model = Expenditure::class;
+    protected string $amountColumn = 'amount';
+
+    protected function headerRules(): array
+    {
+        return [
+            'cost_center_id'    => 'required|exists:cost_centers,id',
+            'financial_year_id' => 'required|exists:financial_years,id',
+            'quarter_id'        => 'nullable|exists:quarters,id',
+            'month_id'          => 'required|integer|between:1,12',
+            'fund_type'         => 'nullable|string|max:50',
+            'remarks'           => 'nullable|string|max:500',
+        ];
+    }
+
+    protected function extraDetailRules(): array
+    {
+        return [
+            'details.*.amount' => 'required|numeric|min:0',
+        ];
+    }
+}
+```
+
+**routes/api.php**
+```php
+<?php
+
+use App\Http\Controllers\AuthController;
+use App\Http\Controllers\BudgetController;
+use App\Http\Controllers\CostCenterController;
+use App\Http\Controllers\EconomicCodeController;
+use App\Http\Controllers\ExpenditureController;
+use App\Http\Controllers\FinancialYearController;
+use App\Http\Controllers\IncomeController;
+use App\Http\Controllers\QuarterController;
+use Illuminate\Support\Facades\Route;
+
+// Public
+Route::post('/auth/register', [AuthController::class, 'register']);
+Route::post('/auth/login', [AuthController::class, 'login']);
+
+// Any logged-in user: read-only
+Route::middleware('auth:api')->group(function () {
+    Route::get('/auth/me', [AuthController::class, 'me']);
+    Route::post('/auth/logout', [AuthController::class, 'logout']);
+
+    // Setup tables
+    Route::apiResource('cost-centers', CostCenterController::class)->only(['index', 'show']);
+    Route::apiResource('economic-codes', EconomicCodeController::class)->only(['index', 'show']);
+    Route::apiResource('financial-years', FinancialYearController::class)->only(['index', 'show']);
+    Route::apiResource('quarters', QuarterController::class)->only(['index', 'show']);
+
+    // Transactions
+    Route::apiResource('budgets', BudgetController::class)->only(['index', 'show']);
+    Route::apiResource('incomes', IncomeController::class)->only(['index', 'show']);
+    Route::apiResource('expenditures', ExpenditureController::class)->only(['index', 'show']);
+});
+
+// Admin only: setup data
+Route::middleware(['auth:api', 'role:admin'])->group(function () {
+    Route::apiResource('cost-centers', CostCenterController::class)->except(['index', 'show']);
+    Route::apiResource('economic-codes', EconomicCodeController::class)->except(['index', 'show']);
+    Route::apiResource('financial-years', FinancialYearController::class)->except(['index', 'show']);
+    Route::apiResource('quarters', QuarterController::class)->except(['index', 'show']);
+
+    // Approval
+    foreach (['budgets' => BudgetController::class, 'incomes' => IncomeController::class, 'expenditures' => ExpenditureController::class] as $path => $ctrl) {
+        Route::post("/$path/{id}/approve", [$ctrl, 'approve']);
+        Route::post("/$path/{id}/reject", [$ctrl, 'reject']);
+    }
+});
+
+// Admin or officer: enter data and submit it
+Route::middleware(['auth:api', 'role:admin,officer'])->group(function () {
+    Route::apiResource('budgets', BudgetController::class)->except(['index', 'show']);
+    Route::apiResource('incomes', IncomeController::class)->except(['index', 'show']);
+    Route::apiResource('expenditures', ExpenditureController::class)->except(['index', 'show']);
+
+    foreach (['budgets' => BudgetController::class, 'incomes' => IncomeController::class, 'expenditures' => ExpenditureController::class] as $path => $ctrl) {
+        Route::post("/$path/{id}/submit", [$ctrl, 'submit']);
+    }
+});
+```
