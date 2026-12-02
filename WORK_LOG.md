@@ -2304,3 +2304,568 @@ Route::middleware(['auth:api', 'role:admin,officer'])->group(function () {
     }
 });
 ```
+
+---
+
+## Phase 2: AI service (Python + FastAPI)
+
+### Step 2.1: Python environment and /health endpoint  [DONE]
+**What / why:** The AI runs as a separate small web service (FastAPI) on port 8001. Laravel sends it numbers over HTTP and shows the answer; the AI never touches the database. A **virtual environment** (`.venv`) keeps this project's Python packages separate from the rest of the computer. `requirements.txt` lists the packages so anyone can rebuild the environment with one command.
+Commands run:
+```powershell
+cd "D:\Project Documents\SmartFMISi-service"
+python -m venv .venv
+.venv\Scriptsctivate
+pip install fastapi uvicorn scikit-learn xgboost numpy pandas
+```
+Result: all packages installed on Python 3.14.7 (no need to switch to 3.12): fastapi 0.165, scikit-learn 1.9.1, xgboost 3.4.1, numpy 2.5.5, pandas 3.1.2, uvicorn 0.55. Only a harmless "new pip version available" notice.
+Packages and what they are for: `fastapi` + `uvicorn` = the web service; `numpy` + `pandas` = number and table handling; `scikit-learn` = Linear Regression, Random Forest, Isolation Forest, TF-IDF + SVM; `xgboost` = gradient boosting forecaster.
+Note: we did NOT install `torch` (about 2 GB). LSTM / BERT are left as optional future work.
+Checked by me: `main.py` imports without errors, `health()` returns the expected answer, and the route `/health` is registered.
+
+**Command run:**
+```powershell
+uvicorn main:app --reload --port 8001
+```
+Result: http://127.0.0.1:8001/health returned `{"status":"ok","service":"smartfmis-ai","version":"0.1.0"}`.
+Then open http://127.0.0.1:8001/health in the browser. Expected: `{"status":"ok","service":"smartfmis-ai","version":"0.1.0"}`. Interactive docs (Swagger): http://127.0.0.1:8001/docs
+
+**ai-service/requirements.txt**
+```
+fastapi>=0.115
+uvicorn>=0.30
+scikit-learn>=1.5
+xgboost>=2.0
+numpy>=2.0
+pandas>=2.2
+```
+
+**ai-service/main.py**
+```python
+from fastapi import FastAPI
+
+app = FastAPI(title="SmartFMIS AI Service", version="0.1.0")
+
+
+@app.get("/health")
+def health():
+    """Laravel (and you) can call this to check that the AI service is alive."""
+    return {"status": "ok", "service": "smartfmis-ai", "version": "0.1.0"}
+```
+
+### Step 2.2: Forecast endpoint `/forecast`  [DONE]
+**What / why:** Predict the next months of expenditure (or income) and compare several models so we can show which one is best. This is the first thesis result.
+**Theory (simple):**
+- A time series is turned into a normal table: each row = the last 3 months, target = the next month. Then any regression model can learn from it.
+- **Fix of the old project's weakness:** the old code used only "month number" as input, so Random Forest / XGBoost predicted a flat line (trees cannot extend a trend). Here each 3-month window is divided by its own average, so the models learn the *shape* and still work when the numbers grow.
+- **Models compared:** Naive (= "same as last month", the baseline every model must beat), Linear Regression, Random Forest, XGBoost.
+- **Walk-forward validation:** for each of the last 6 months, train only on the months before it and predict it. This copies real use (no peeking at the future) and is more honest than one random split.
+- **Metrics:** MAE (average error in money), RMSE (punishes big errors), MAPE (% error), R2 (1 = perfect, 0 = no better than the average).
+- Multi-month forecast is done one month at a time; each prediction becomes input for the next one.
+- By default the best model (lowest MAE) is used; `model` can force one.
+**Files:** new `ai-service/forecast.py` (logic) and updated `ai-service/main.py` (endpoint `POST /forecast`). No new package needed.
+Request body: `series` (at least 12 monthly totals, oldest first), `horizon` (1 to 12, default 3), `model` (optional), `start_month` (optional, calendar month of the first value, 7 = July).
+
+**Result of my test on the seeded data (41 months, approved expenditure; only read from the database):**
+| Cost center | Model | MAE | MAPE % | R2 |
+|---|---|---|---|---|
+| Head Office | Naive | 19,800 | 2.75 | -0.14 |
+| Head Office | Linear | 31,345 | 4.42 | -3.07 |
+| Head Office | Random Forest | 18,839 | 2.62 | -0.16 |
+| Head Office | **XGBoost (best)** | **16,594** | **2.30** | 0.12 |
+| Training Wing | Naive | 33,517 | 6.97 | -0.73 |
+| Training Wing | Linear | 29,409 | 6.04 | -0.28 |
+| Training Wing | Random Forest | 26,700 | 5.43 | -0.17 |
+| Training Wing | **XGBoost (best)** | **24,481** | **4.99** | -0.07 |
+Forecast next 3 months: Head Office 747,039 / 783,762 / 756,563; Training Wing 463,333 / 468,052 / 461,577.
+**How to read this honestly (good for the viva):**
+1. XGBoost beats the naive baseline on both cost centers, but only by 10 to 16%. Monthly spending is noisy, so R2 stays near zero. Say this openly; do not oversell.
+2. Linear Regression is worst on Head Office (R2 -3). With only 35 training rows, a straight-line model is unstable on a window of 3 months.
+3. **Experiment:** adding month-of-year as an input made things worse here (Head Office MAE: Random Forest 13,969 without vs 18,839 with; Linear 18,570 without vs 31,345 with). With about 35 rows there is too little data to learn seasonality, and the seasonal pattern differs per expense code. So `start_month` is optional and off by default. Report this as a finding and as future work (more years of data, or forecasting each expense code separately).
+
+**Test (Git Bash; the server from Step 2.1 reloads by itself):**
+```bash
+curl -s -X POST http://127.0.0.1:8001/forecast -H "Content-Type: application/json" -d '{"type":"expenditure","series":[100,105,98,110,115,120,118,125,130,128,135,140,138,145],"horizon":3}'
+```
+Or open http://127.0.0.1:8001/docs, choose POST /forecast, click "Try it out".
+
+**Your curl test result:** the output matched my test exactly: `model_used: xgboost`, `predictions: [150.69, 148.56, 156.27]`, XGBoost MAE 0.39 (best), Naive MAE 4.5. Step 2.2 works.
+
+#### Step 2.2 files with full code
+
+**ai-service/forecast.py**
+```python
+"""Monthly forecasting: compare Naive, Linear Regression, Random Forest and XGBoost.
+
+Idea: turn the time series into a normal table.
+    row = the last N months (+ month-of-year)   ->   target = the next month
+Every window is divided by its own average, so the models learn the *shape*
+(trend / seasonality) instead of the absolute size. This also lets tree models
+(Random Forest, XGBoost) handle series that grow over time.
+"""
+import numpy as np
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import LinearRegression
+from xgboost import XGBRegressor
+
+N_LAGS = 3
+MODELS = ["linear", "random_forest", "xgboost"]
+
+
+def _make_model(name):
+    if name == "random_forest":
+        return RandomForestRegressor(n_estimators=100, random_state=42)
+    if name == "xgboost":
+        return XGBRegressor(n_estimators=100, max_depth=3, learning_rate=0.1, random_state=42)
+    return LinearRegression()
+
+
+def _month_features(month):
+    """Month of year as a circle (so December is next to January)."""
+    angle = 2 * np.pi * (month - 1) / 12
+    return [np.sin(angle), np.cos(angle)]
+
+
+def _row(window, month):
+    """One feature row from the last N values. month = calendar month of the value to predict (or None)."""
+    scale = float(np.mean(window)) or 1.0
+    feats = list(np.array(window) / scale)
+    if month is not None:
+        feats += _month_features(month)
+    return feats, scale
+
+
+def _month_of(index, start_month):
+    return None if start_month is None else (start_month - 1 + index) % 12 + 1
+
+
+def _build_table(y, start_month):
+    X, t = [], []
+    for i in range(N_LAGS, len(y)):
+        feats, scale = _row(y[i - N_LAGS:i], _month_of(i, start_month))
+        X.append(feats)
+        t.append(y[i] / scale)
+    return np.array(X), np.array(t)
+
+
+def _fit_predict_next(name, history, start_month):
+    """Train on `history` and predict the single next value."""
+    X, t = _build_table(history, start_month)
+    model = _make_model(name).fit(X, t)
+    feats, scale = _row(history[-N_LAGS:], _month_of(len(history), start_month))
+    return float(model.predict([feats])[0] * scale)
+
+
+def _metrics(actual, predicted):
+    a, p = np.array(actual), np.array(predicted)
+    err = a - p
+    ss_tot = float(np.sum((a - a.mean()) ** 2))
+    return {
+        "mae": round(float(np.mean(np.abs(err))), 2),
+        "rmse": round(float(np.sqrt(np.mean(err ** 2))), 2),
+        "mape": round(float(np.mean(np.abs(err / a)) * 100), 2),
+        "r2": round(1 - float(np.sum(err ** 2)) / ss_tot, 4) if ss_tot else 0.0,
+    }
+
+
+def compare_models(series, start_month=None, test_size=None):
+    """Walk-forward test: for each of the last `test_size` months, train only on the months before it
+    and predict it. This mimics real use (no peeking into the future). Returns metrics per model."""
+    y = list(map(float, series))
+    n = len(y)
+    test_size = test_size or min(6, max(2, n // 5))
+    first_test = n - test_size
+    actual = y[first_test:]
+
+    results = {"naive": _metrics(actual, [y[i - 1] for i in range(first_test, n)])}  # "same as last month"
+    for name in MODELS:
+        preds = [_fit_predict_next(name, y[:i], start_month) for i in range(first_test, n)]
+        results[name] = _metrics(actual, preds)
+    return results
+
+
+def forecast(series, horizon=3, model=None, start_month=None):
+    """Compare all models, then forecast `horizon` months with `model` (default: lowest MAE)."""
+    y = list(map(float, series))
+    comparison = compare_models(y, start_month)
+    best = min(MODELS, key=lambda m: comparison[m]["mae"])
+    chosen = model if model in MODELS else best
+
+    history = y[:]
+    predictions = []
+    for _ in range(horizon):  # one month at a time; each prediction becomes input for the next
+        nxt = _fit_predict_next(chosen, history, start_month)
+        predictions.append(round(nxt, 2))
+        history.append(nxt)
+
+    return {
+        "model_used": chosen,
+        "best_model": best,
+        "predictions": predictions,
+        "comparison": comparison,
+    }
+```
+
+**ai-service/main.py**
+```python
+from fastapi import FastAPI
+from pydantic import BaseModel, Field
+
+import forecast as fc
+
+app = FastAPI(title="SmartFMIS AI Service", version="0.1.0")
+
+
+@app.get("/health")
+def health():
+    """Laravel (and you) can call this to check that the AI service is alive."""
+    return {"status": "ok", "service": "smartfmis-ai", "version": "0.1.0"}
+
+
+class ForecastRequest(BaseModel):
+    type: str = "expenditure"                       # expenditure | income
+    series: list[float] = Field(min_length=12)      # monthly totals, oldest first
+    horizon: int = Field(default=3, ge=1, le=12)    # how many months ahead
+    model: str | None = None                        # linear | random_forest | xgboost (default: best one)
+    start_month: int | None = Field(default=None, ge=1, le=12)  # calendar month of series[0] (7 = July)
+
+
+@app.post("/forecast")
+def forecast(req: ForecastRequest):
+    result = fc.forecast(req.series, req.horizon, req.model, req.start_month)
+    return {"type": req.type, "n": len(req.series), "horizon": req.horizon, **result}
+```
+
+#### Step 2.2 plain-language explanation of the code (সহজ ব্যাখ্যা, for learning and the viva)
+
+**Big picture in one line:** AI looks for a pattern in old months and uses it to guess the next month.
+Example training table the models learn from (each row = last 3 months -> next month):
+| Last 3 months | Next month (answer) |
+|---|---|
+| 70, 72, 75 | 77 |
+| 72, 75, 77 | 80 |
+| 75, 77, 80 | 82 |
+41 months of data give about 38 such rows.
+
+**The 4 methods compared:** Naive = "same as last month" (the minimum every model must beat); Linear Regression = draws a straight line; Random Forest = 100 decision trees, takes their average; XGBoost = builds trees one by one, each fixing the mistakes of the previous one.
+
+**Walk-forward test (the honest exam):** hide one of the last 6 months, train only on the months before it, guess it, compare with the real value, repeat for 6 months, then average the error. The model never sees the future.
+
+**main.py (the door):**
+- `app = FastAPI(...)`: the web service that `uvicorn main:app` runs.
+- `@app.get("/health")`: opening /health tells you the service is alive.
+- `class ForecastRequest`: the form rules. `series` = monthly totals (at least 12), `horizon` = months ahead (1 to 12, default 3), `model` = optional, `start_month` = optional calendar month of the first value (7 = July). Wrong input is rejected automatically.
+- `@app.post("/forecast")`: receives the data, passes it to `forecast.py`, and returns the result with `type`, `n` and `horizon` added.
+
+**forecast.py (the brain), function by function:**
+1. `N_LAGS = 3`, `MODELS = [...]`: look at the previous 3 months; the three AI methods (Naive is calculated separately).
+2. `_make_model(name)`: a factory that creates the chosen model. `n_estimators=100` = 100 trees, `max_depth=3` = simple trees (less memorising), `random_state=42` = same result every run.
+3. `_month_features(month)`: puts months on a circle (sin/cos) so December is next to January. Optional and off by default.
+4. `_row(window, month)`: divides the 3 values by their own average, e.g. [300000, 330000, 360000] becomes [0.91, 1.0, 1.09]. The model learns the shape (rising), not the big numbers. `scale` is kept so the answer can be multiplied back to money. This fixes the old project's flat-line problem.
+5. `_build_table(y, start_month)`: builds the training table. X = previous 3 months (divided by their average); t = the real next month (divided by the same average).
+6. `_fit_predict_next(name, history, start_month)`: build table, train the model (`.fit`), take the last 3 months, predict (`.predict`), multiply by `scale` to get money.
+7. `_metrics(actual, predicted)`: the marksheet. MAE = average error in money (lower is better); RMSE = punishes big errors; MAPE = % error; R2 = 1 perfect, 0 = no better than the average.
+8. `compare_models(series, start_month)`: walk-forward test on the last 6 months for Naive and the three models; returns one marksheet per model.
+9. `forecast(series, horizon, model, start_month)`: runs `compare_models`, picks the model with the lowest MAE (`best`) unless the user forced one (`chosen`), then predicts month by month; each prediction is added to the history and used to predict the next month.
+
+**Flow:** data in (main.py) -> marksheets and best model (compare_models) -> 3-month guess with the best model (forecast) -> answer out (main.py).
+
+#### What `/forecast` finally returns (real output for the 14-point example series [100,105,98,110,115,120,118,125,130,128,135,140,138,145], horizon 3)
+```json
+{
+  "type": "expenditure",
+  "n": 14,
+  "horizon": 3,
+  "model_used": "xgboost",
+  "best_model": "xgboost",
+  "predictions": [150.69, 148.56, 156.27],
+  "comparison": {
+    "naive":         {"mae": 4.5,  "rmse": 5.15, "mape": 3.14, "r2": -1.1633},
+    "linear":        {"mae": 3.57, "rmse": 4.13, "mape": 2.56, "r2": -0.3925},
+    "random_forest": {"mae": 0.71, "rmse": 0.73, "mape": 0.5,  "r2": 0.9566},
+    "xgboost":       {"mae": 0.39, "rmse": 0.46, "mape": 0.27, "r2": 0.9825}
+  }
+}
+```
+Meaning of each field:
+- `type`, `n`, `horizon`: what you sent (kind of data, number of months given, months asked for).
+- `model_used`: the model that produced `predictions`.
+- `best_model`: the model with the lowest error in the walk-forward test.
+- `predictions`: the guessed values for the next 3 months, in the same unit as the input.
+- `comparison`: the marksheet of every model. This is the table for the thesis. Here XGBoost has the smallest MAE (0.39), so it was chosen.
+Note: this small example series is a clean upward trend, so the errors are tiny. The real seeded data is noisier (see the table above).
+
+#### Step 2.2 the four metrics explained (MAE, RMSE, MAPE, R2): মাপকাঠির সহজ ব্যাখ্যা
+All four answer one question: **how far was the AI's guess from the real value?** Only the way of measuring differs.
+
+Worked example (3 months):
+| Month | Actual | AI guess | Error (actual - guess) |
+|---|---|---|---|
+| 1 | 100 | 98 | +2 |
+| 2 | 110 | 115 | -5 |
+| 3 | 120 | 118 | +2 |
+
+1. **MAE (Mean Absolute Error)**: drop the plus/minus signs, then average the errors: (2 + 5 + 2) / 3 = **3**. Reading: "the AI is wrong by 3 on average". It is in the same unit as the data (money), so it is the easiest to read. Lower is better.
+2. **RMSE (Root Mean Squared Error)**: square each error, average, then take the square root: sqrt((4 + 25 + 4) / 3) = sqrt(11) = **3.32**. Reading: like MAE, but one big mistake pushes it up. If RMSE is much bigger than MAE, the model sometimes makes a very large error, which is dangerous in finance. Lower is better.
+3. **MAPE (Mean Absolute Percentage Error)**: divide each error by the real value and average: (2% + 4.5% + 1.7%) / 3 = **2.7%**. Reading: "the AI is wrong by 2.7% on average". Because it is a percentage, you can compare a big cost center with a small one. Lower is better. Rough guide: below 10% very good, 10 to 20% good, 20 to 50% acceptable, above 50% weak.
+4. **R2 (R-squared)**: asks "how much better is the AI than always guessing the average?" Here the average is 110 and R2 = **0.84**. 1 = perfect, 0.8 to 1 = very good, 0.5 = so-so, 0 = no better than always saying the average, **negative = worse than saying the average**. Higher is better.
+
+How to read our real result (Head Office):
+| Model | MAE | MAPE | R2 |
+|---|---|---|---|
+| Naive | 19,800 | 2.75% | -0.14 |
+| XGBoost | 16,594 | 2.30% | 0.12 |
+- XGBoost makes smaller errors than Naive (MAE and MAPE), so it is better.
+- R2 is low for both because monthly spending moves up and down randomly. The money is large and steady (salary), so the % error stays small, but the small month-to-month wiggles are hard to catch.
+- Say this in the viva: "We use MAE and MAPE for the average error, RMSE to catch big mistakes, and R2 to see how much better the AI is than a plain average. XGBoost beat the Naive baseline on all of them."
+
+### Step 2.3: Risk endpoint `/risk` and anomaly endpoint `/anomaly`  [CODE WRITTEN, test with curl below]
+**What / why:** Two early-warning features. `/risk` says whether a budget will run out before the year ends. `/anomaly` finds unusually large or small entries in a monthly series.
+New files: `ai-service/risk.py`, `ai-service/anomaly.py`; `main.py` updated with the two endpoints. No new package.
+
+#### A. Risk (`/risk`): rule-based, fully explainable
+**Idea (simple):** like fuel in a car. If you have used 70% of the budget and the year is 67% over, check the speed, not only the level.
+1. **Speed** = average monthly spending (last 3 months if given, else spent / months passed).
+2. **Projected year-end** = spent so far + speed x months left.
+3. **Compare with budget:** projected above 100% = **HIGH**; 90 to 100% = **MEDIUM**; below 90% = **LOW**.
+4. It also returns the expected overrun amount, the month the money may run out, and a list of plain-language `reasons`. This "why" is what makes the AI trustworthy for an officer.
+**Honest note for the viva:** this is a rule-based risk score (a transparent formula), not a trained ML classifier. It is the right choice because we have only 3 cost centers x 4 years of budgets (too few for training) and officers need to see the reason. A trained classifier is future work once real data exists.
+Request: `budget`, `spent`, `elapsed_months` (required); `total_months` (default 12), `series` (optional monthly spending).
+My checks (formula test only):
+| Case | Utilization | Projected | Result |
+|---|---|---|---|
+| Training Wing, month 8: budget 4,127,400, spent 2,900,000 | 70.3% | 105.4% | **HIGH**, overrun about 222,600, runs out around month 11.4 |
+| Head Office, full year: budget 8,207,900, spent 7,973,500 | 97.1% | 97.1% | MEDIUM |
+| Safe: budget 1,000,000, spent 300,000, month 6 | 30% | 60% | LOW |
+
+#### B. Anomaly (`/anomaly`): two detectors on one monthly series
+**Use it on ONE series, for example "Travel expense of the Training Wing".** (A whole-cost-center total hides a spike in one code.)
+- **Step 0, remove the normal trend:** each value is divided by the median of its neighbouring months (window of 5). Result `ratio`: 1.0 = normal, 6.0 = six times the usual. So normal inflation or growth is not flagged.
+- **Detector 1, robust z-score:** how far is the ratio from typical, measured with the median and MAD (a spike cannot hide itself by pulling the average).
+- **Detector 2, Isolation Forest (ML):** an unsupervised model that isolates odd points quickly; it needs no labels.
+- **Materiality rule (my fix):** a point is flagged only if it is also at least 50% away from the usual level. Without it, very stable lines like salary (about +-1%) flagged every small normal change.
+- Each flagged point returns `ratio`, `z_score`, which detector found it, `confirmed_by_both`, and a reason such as "4.3x higher than the usual level of its neighbouring months".
+**Evaluation against the 6 seeded anomalies (ground truth) on 36 series x 41 months = 1,476 points (read only from the database):**
+| Setting | Found | False alarms | Precision | Recall |
+|---|---|---|---|---|
+| Z-score only, no materiality rule | 6 of 6 | 100 | 0.06 | 1.00 |
+| Isolation Forest only, no rule | 6 of 6 | 66 | 0.08 | 1.00 |
+| **Both agree, with 50% materiality rule (default)** | **6 of 6** | **9** | **0.40** | **1.00** |
+| Both agree, 100% materiality rule | 6 of 6 | 5 | 0.55 | 1.00 |
+**How to read it honestly:**
+1. **Recall is 100%:** every injected anomaly was found. Our injected spikes are large (5 to 15 times), so this is the easy case. Real fraud can be smaller.
+2. **The remaining 9 false alarms are all real seasonal peaks, not random errors:** Training & Workshop in March (8 cases), Computer purchases in June (2), and one Miscellaneous Income noise. The model sees "twice the usual" and does not know that March is training season.
+3. **Improvement (future work, good idea for the thesis):** compare each month with the **same month of the previous year** (seasonal baseline). That should remove most false alarms.
+4. "Confirmed by both" cuts false alarms about 4 times (from 32 to 9 at the same setting). Use it as a high-confidence flag; use single-detector flags as "please check".
+
+**Test commands (Git Bash; the service reloads by itself):**
+```bash
+curl -s -X POST http://127.0.0.1:8001/risk -H "Content-Type: application/json" -d '{"budget":4127400,"spent":2900000,"elapsed_months":8}'
+```
+```bash
+curl -s -X POST http://127.0.0.1:8001/anomaly -H "Content-Type: application/json" -d '{"series":[100,102,98,105,101,99,630,103,104,100,101,99,102,97]}'
+```
+Expected: the first returns `risk_level: HIGH` with reasons; the second flags index 6 (value 630) with ratio about 6.
+
+#### Step 2.3 files with full code
+
+**ai-service/risk.py**
+```python
+"""Budget overrun risk: "at the current spending speed, will the budget run out before the year ends?"
+
+Method (rule-based, fully explainable):
+  1. speed      = average monthly spending (last 3 months if we have them, else spent / months passed)
+  2. projected  = spent so far + speed x months left
+  3. compare projected with the budget -> LOW / MEDIUM / HIGH
+Every answer also lists the reasons, so an officer can see WHY it was flagged.
+"""
+
+HIGH_AT = 1.00    # projected spend above 100% of the budget
+MEDIUM_AT = 0.90  # projected spend between 90% and 100%
+
+
+def assess(budget, spent, elapsed_months, total_months=12, series=None):
+    left = max(total_months - elapsed_months, 0)
+    utilization = spent / budget if budget else 0.0
+    time_used = elapsed_months / total_months if total_months else 0.0
+
+    # spending speed per month
+    if series and len(series) >= 3:
+        speed = sum(series[-3:]) / 3
+        speed_basis = "average of the last 3 months"
+    elif elapsed_months > 0:
+        speed = spent / elapsed_months
+        speed_basis = "average since the start of the year"
+    else:
+        speed, speed_basis = 0.0, "no spending history yet"
+
+    projected = spent + speed * left
+    projected_ratio = projected / budget if budget else 0.0
+    overrun = max(projected - budget, 0.0)
+
+    # in which month will the money run out (counted from the start of the year)?
+    runs_out_in = None
+    if speed > 0 and spent < budget:
+        extra_months = (budget - spent) / speed
+        if extra_months <= left:
+            runs_out_in = round(elapsed_months + extra_months, 1)
+    elif spent >= budget:
+        runs_out_in = float(elapsed_months)
+
+    if projected_ratio > HIGH_AT or utilization >= 1:
+        level = "HIGH"
+    elif projected_ratio >= MEDIUM_AT:
+        level = "MEDIUM"
+    else:
+        level = "LOW"
+
+    reasons = [
+        f"{utilization:.0%} of the budget is spent after {elapsed_months} of {total_months} months ({time_used:.0%} of the year).",
+        f"Spending speed is {speed:,.0f} per month ({speed_basis}).",
+        f"At this speed the year will end at {projected:,.0f}, which is {projected_ratio:.0%} of the budget.",
+    ]
+    if overrun > 0:
+        reasons.append(f"Expected overrun: {overrun:,.0f}.")
+    if runs_out_in is not None and spent < budget:
+        reasons.append(f"The budget may run out around month {runs_out_in}.")
+    if utilization > time_used + 0.10:
+        reasons.append("Spending is running ahead of the calendar.")
+
+    return {
+        "risk_level": level,
+        "utilization_pct": round(utilization * 100, 1),
+        "time_elapsed_pct": round(time_used * 100, 1),
+        "monthly_speed": round(speed, 2),
+        "projected_total": round(projected, 2),
+        "projected_pct": round(projected_ratio * 100, 1),
+        "expected_overrun": round(overrun, 2),
+        "runs_out_in_month": runs_out_in,
+        "reasons": reasons,
+    }
+```
+
+**ai-service/anomaly.py**
+```python
+"""Anomaly detection on one monthly series (for example: Travel expense of one cost center).
+
+Two detectors look at the same series:
+  1. Robust z-score  - "how far from the usual level, measured with the median (not the average)"
+  2. Isolation Forest - an ML model that isolates points that are easy to separate from the rest
+
+Both detectors must also pass a materiality rule (at least 50% away from the usual level).
+
+Step 0 (both use it): remove the slow trend. Each value is divided by the median of its
+neighbours (rolling window), so a normal rise because of inflation is not called an anomaly.
+ratio 1.0 = normal, 6.0 = six times the usual level.
+"""
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import IsolationForest
+
+
+def detect(series, z_threshold=3.5, contamination=0.03, window=5, min_change=0.5):
+    y = np.array(series, dtype=float)
+    n = len(y)
+
+    # Step 0: usual level around each month = rolling median of the neighbours
+    local = np.array(pd.Series(y).rolling(window, center=True, min_periods=1).median(), dtype=float)
+    local[local <= 0] = np.nan
+    ratio = np.where(np.isnan(local), 1.0, y / local)
+
+    # Detector 1: robust z-score on the ratios (median and MAD are not distorted by the spike itself)
+    med = np.median(ratio)
+    mad = np.median(np.abs(ratio - med)) or 1e-9
+    z = 0.6745 * (ratio - med) / mad
+    # Materiality rule: a point must also be at least `min_change` (50%) away from the usual level.
+    # Without it, very stable lines (e.g. salary, +-1%) would flag every small normal change.
+    material = np.abs(ratio - 1) >= min_change
+    z_flags = (np.abs(z) > z_threshold) & material
+
+    # Detector 2: Isolation Forest on the ratios
+    forest = IsolationForest(contamination=contamination, random_state=42)
+    if_flags = (forest.fit_predict(ratio.reshape(-1, 1)) == -1) & material
+
+    points = []
+    for i in range(n):
+        if z_flags[i] or if_flags[i]:
+            kind = "higher" if ratio[i] > 1 else "lower"
+            points.append({
+                "index": i,
+                "value": round(float(y[i]), 2),
+                "usual": None if np.isnan(local[i]) else round(float(local[i]), 2),
+                "ratio": round(float(ratio[i]), 2),
+                "z_score": round(float(z[i]), 2),
+                "by_zscore": bool(z_flags[i]),
+                "by_isolation_forest": bool(if_flags[i]),
+                "confirmed_by_both": bool(z_flags[i] and if_flags[i]),
+                "reason": f"{ratio[i]:.1f}x {kind} than the usual level of its neighbouring months",
+            })
+
+    return {
+        "n": n,
+        "zscore_indices": [i for i in range(n) if z_flags[i]],
+        "isolation_forest_indices": [i for i in range(n) if if_flags[i]],
+        "confirmed_indices": [i for i in range(n) if z_flags[i] and if_flags[i]],
+        "points": points,
+    }
+```
+
+**ai-service/main.py**
+```python
+from fastapi import FastAPI
+from pydantic import BaseModel, Field
+
+import anomaly as an
+import forecast as fc
+import risk as rk
+
+app = FastAPI(title="SmartFMIS AI Service", version="0.1.0")
+
+
+@app.get("/health")
+def health():
+    """Laravel (and you) can call this to check that the AI service is alive."""
+    return {"status": "ok", "service": "smartfmis-ai", "version": "0.1.0"}
+
+
+# ---------------------------------------------------------------- forecast
+class ForecastRequest(BaseModel):
+    type: str = "expenditure"                       # expenditure | income
+    series: list[float] = Field(min_length=12)      # monthly totals, oldest first
+    horizon: int = Field(default=3, ge=1, le=12)    # how many months ahead
+    model: str | None = None                        # linear | random_forest | xgboost (default: best one)
+    start_month: int | None = Field(default=None, ge=1, le=12)  # calendar month of series[0] (7 = July)
+
+
+@app.post("/forecast")
+def forecast(req: ForecastRequest):
+    result = fc.forecast(req.series, req.horizon, req.model, req.start_month)
+    return {"type": req.type, "n": len(req.series), "horizon": req.horizon, **result}
+
+
+# -------------------------------------------------------------------- risk
+class RiskRequest(BaseModel):
+    budget: float = Field(gt=0)                     # annual allocation
+    spent: float = Field(ge=0)                      # spent so far this year
+    elapsed_months: int = Field(ge=0, le=12)        # months passed in the financial year
+    total_months: int = Field(default=12, ge=1, le=12)
+    series: list[float] | None = None               # monthly spending so far (optional, oldest first)
+
+
+@app.post("/risk")
+def risk(req: RiskRequest):
+    return rk.assess(req.budget, req.spent, req.elapsed_months, req.total_months, req.series)
+
+
+# ----------------------------------------------------------------- anomaly
+class AnomalyRequest(BaseModel):
+    type: str = "expenditure"
+    series: list[float] = Field(min_length=8)       # monthly values of ONE cost center / ONE code
+    z_threshold: float = Field(default=3.5, gt=0)
+    contamination: float = Field(default=0.03, gt=0, lt=0.5)
+
+
+@app.post("/anomaly")
+def anomaly(req: AnomalyRequest):
+    return {"type": req.type, **an.detect(req.series, req.z_threshold, req.contamination)}
+```
